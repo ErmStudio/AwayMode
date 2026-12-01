@@ -3,9 +3,15 @@ package ru.awaymode.app;
 import java.util.Collections;
 import java.util.Set;
 
+/** Pure rule engine: given the current network and the user's rules, decides what to do with the VPN. */
 final class NetworkRuleDecision {
+    enum Transport { WIFI, MOBILE, OTHER, OFFLINE }
+
+    /** Stable identifier of the situation; the same key means the same command was already handled. */
     final String key;
+    /** Human-readable explanation for the status screen and the event log. */
     final String reason;
+    /** TRUE = turn VPN on, FALSE = turn VPN off, null = leave VPN alone. */
     final Boolean connect;
 
     private NetworkRuleDecision(String key, String reason, Boolean connect) {
@@ -14,34 +20,41 @@ final class NetworkRuleDecision {
         this.connect = connect;
     }
 
-    static NetworkRuleDecision evaluate(boolean wifiConnected, String currentSsid, String previousSsid,
-                                        Set<String> trusted, Set<String> vpnRequired) {
-        Set<String> white = trusted == null ? Collections.emptySet() : trusted;
-        Set<String> black = vpnRequired == null ? Collections.emptySet() : vpnRequired;
-        String previous = previousSsid == null ? "" : previousSsid;
+    static NetworkRuleDecision evaluate(Transport transport, String ssid,
+                                        Set<String> noVpn, Set<String> withVpn,
+                                        boolean unknownWifiConnects, boolean mobileConnects) {
+        Set<String> off = noVpn == null ? Collections.emptySet() : noVpn;
+        Set<String> on = withVpn == null ? Collections.emptySet() : withVpn;
+        if (transport == null) transport = Transport.OFFLINE;
 
-        if (!wifiConnected) {
-            String reason = previous.isEmpty()
-                    ? "Wi-Fi отключён; по правилу мобильной сети включаем INCY"
-                    : "Потеряли Wi-Fi сеть «" + previous + "»; на мобильной сети включаем INCY";
-            return new NetworkRuleDecision("mobile|connect", reason, true);
+        switch (transport) {
+            case OFFLINE:
+                return new NetworkRuleDecision("offline", "Нет подключения — ждём сеть", null);
+            case OTHER:
+                return new NetworkRuleDecision("other", "Подключение не Wi-Fi и не мобильное — VPN не трогаем", null);
+            case MOBILE:
+                return mobileConnects
+                        ? new NetworkRuleDecision("mobile|connect", "Мобильный интернет → включить VPN", true)
+                        : new NetworkRuleDecision("mobile|none", "Мобильный интернет → VPN не трогаем", null);
+            case WIFI:
+            default:
+                if (ssid == null || ssid.isEmpty()) {
+                    return new NetworkRuleDecision("wifi|hidden",
+                            "Wi-Fi подключён, но Android не сообщает имя сети", null);
+                }
+                if (off.contains(ssid)) {
+                    return new NetworkRuleDecision("wifi|" + ssid + "|disconnect",
+                            "Сеть «" + ssid + "» → выключить VPN", false);
+                }
+                if (on.contains(ssid)) {
+                    return new NetworkRuleDecision("wifi|" + ssid + "|connect",
+                            "Сеть «" + ssid + "» → включить VPN", true);
+                }
+                return unknownWifiConnects
+                        ? new NetworkRuleDecision("wifi|" + ssid + "|connect",
+                                "Незнакомая сеть «" + ssid + "» → включить VPN", true)
+                        : new NetworkRuleDecision("wifi|" + ssid + "|none",
+                                "Незнакомая сеть «" + ssid + "» → VPN не трогаем", null);
         }
-        if (currentSsid == null || currentSsid.isEmpty()) {
-            throw new IllegalArgumentException("SSID is required while Wi-Fi is connected");
-        }
-        if (white.contains(currentSsid)) {
-            return new NetworkRuleDecision("wifi|" + currentSsid + "|disconnect",
-                    "Для сети «" + currentSsid + "» выбрано «Выключить VPN»", false);
-        }
-        if (black.contains(currentSsid)) {
-            return new NetworkRuleDecision("wifi|" + currentSsid + "|connect",
-                    "Для сети «" + currentSsid + "» выбрано «Включить VPN»", true);
-        }
-        if (!previous.isEmpty() && white.contains(previous)) {
-            return new NetworkRuleDecision("wifi|" + currentSsid + "|outside-trusted|connect",
-                    "Покинули доверенную сеть «" + previous + "»; включаем INCY", true);
-        }
-        return new NetworkRuleDecision("wifi|" + currentSsid + "|no-rule",
-                "Сеть «" + currentSsid + "» без правила; VPN не меняем", null);
     }
 }

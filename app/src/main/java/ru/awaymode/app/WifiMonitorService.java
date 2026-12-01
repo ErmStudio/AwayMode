@@ -6,235 +6,306 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
-import android.net.ConnectivityManager;
-import android.net.Network;
-import android.net.NetworkCapabilities;
-import android.net.NetworkRequest;
+import android.content.pm.ServiceInfo;
 import android.net.Uri;
-import android.net.wifi.WifiInfo;
-import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import java.util.Collections;
-import java.util.Set;
 
+/**
+ * Foreground service: watches network changes, applies the user's rules and asks the VPN app
+ * to connect or disconnect. Each distinct situation is handled once (see LAST_DECISION), so the
+ * user can still toggle the VPN manually without the app fighting back.
+ */
 public class WifiMonitorService extends Service {
-    private static final String CHANNEL = "awaymode_monitor";
-    private static final int NOTIFICATION_ID = 42;
-    private static final String LAST_SSID = "last_observed_ssid";
-    static final String LAST_DECISION = "last_network_decision";
-    static final String EXTRA_FORCE_EVALUATION = "force_network_evaluation";
+    static final String EXTRA_FORCE = "force_network_evaluation";
+    static final String EXTRA_OPEN_PAGE = "open_page";
+
+    private static final String CHANNEL_STATUS = "awaymode_monitor";
+    private static final String CHANNEL_ACTIONS = "awaymode_actions";
+    private static final int ID_STATUS = 42;
+    private static final int ID_PROMPT = 43;
+    private static final int ID_UPDATE = 44;
+    private static final long SETTLE_MS = 3000;
+    private static final long VERIFY_MS = 15000;
+    private static final long UPDATE_CHECK_MS = 12L * 60 * 60 * 1000;
+
+    static volatile boolean running;
+
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private ConnectivityManager connectivity;
-    private ConnectivityManager.NetworkCallback callback;
-    private ConnectivityManager.NetworkCallback wifiCallback;
     private SharedPreferences prefs;
-    private String statusText = "Ожидание изменения Wi-Fi";
-    private boolean lastConnectRequested = true;
-    private final SharedPreferences.OnSharedPreferenceChangeListener ruleListener = (shared, key) -> {
-        if (MainActivity.WHITE.equals(key) || MainActivity.BLACK.equals(key)) scheduleEvaluation(3000);
+    private NetworkWatcher watcher;
+    private boolean evaluationPending;
+    private String statusLine = "Определяем сеть…";
+    private String ruleLine = "";
+
+    private final Runnable evaluate = this::evaluate;
+    private final Runnable checkUpdates = this::checkUpdates;
+    private Runnable verify;
+
+    private final SharedPreferences.OnSharedPreferenceChangeListener prefsListener = (shared, key) -> {
+        if (Store.NO_VPN.equals(key) || Store.WITH_VPN.equals(key)
+                || Store.UNKNOWN_WIFI_CONNECT.equals(key) || Store.MOBILE_CONNECT.equals(key)) {
+            schedule(500);
+        }
     };
+
+    static void start(Context context, boolean force) {
+        Intent intent = new Intent(context, WifiMonitorService.class).putExtra(EXTRA_FORCE, force);
+        if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent);
+        else context.startService(intent);
+    }
+
+    static void stop(Context context) {
+        context.stopService(new Intent(context, WifiMonitorService.class));
+    }
 
     @Override public void onCreate() {
         super.onCreate();
-        prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
-        prefs.registerOnSharedPreferenceChangeListener(ruleListener);
-        connectivity = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-        createChannel();
-        startForeground(NOTIFICATION_ID, buildNotification("Мониторинг Wi-Fi запущен · " + BuildConfig.VERSION_NAME));
-        prefs.edit().putBoolean(MainActivity.SERVICE_ALIVE, true).apply();
-        MainActivity.appendLog(this, "Мониторинг запущен, версия " + BuildConfig.VERSION_NAME);
-        registerNetworkCallback();
-        scheduleEvaluation(3000);
+        prefs = Store.prefs(this);
+        createChannels();
+        enterForeground(buildStatusNotification());
+        running = true;
+        prefs.registerOnSharedPreferenceChangeListener(prefsListener);
+        watcher = new NetworkWatcher(this, () -> schedule(SETTLE_MS));
+        if (!watcher.start()) EventLog.add(this, "Android не дал подписаться на изменения сети");
+        EventLog.add(this, "Мониторинг запущен (v" + BuildConfig.VERSION_NAME + ")");
+        schedule(1000);
+        handler.postDelayed(checkUpdates, 60_000);
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        prefs.edit().putBoolean(MainActivity.AUTO, true).apply();
-        if (intent != null && intent.getBooleanExtra(EXTRA_FORCE_EVALUATION, false)) {
-            prefs.edit().remove(LAST_DECISION).apply();
-            MainActivity.appendLog(this, "Применяю правило для текущей сети заново");
-            scheduleEvaluation(3000);
+        if (intent != null && intent.getBooleanExtra(EXTRA_FORCE, false)) {
+            prefs.edit().remove(Store.LAST_DECISION).apply();
+            schedule(500);
         }
         return START_STICKY;
     }
 
-    private void registerNetworkCallback() {
-        if (connectivity == null) { setStatus("Не удалось получить ConnectivityManager"); return; }
-        callback = new ConnectivityManager.NetworkCallback() {
-            @Override public void onAvailable(Network network) {
-                scheduleEvaluation(3000);
-            }
-            @Override public void onLost(Network network) {
-                scheduleEvaluation(3000);
-            }
-            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-                scheduleEvaluation(3000);
-            }
-        };
-        try {
-            connectivity.registerDefaultNetworkCallback(callback);
-        } catch (Exception e) {
-            setStatus("Не удалось включить мониторинг: " + e.getClass().getSimpleName());
-        }
-        wifiCallback = new ConnectivityManager.NetworkCallback() {
-            @Override public void onAvailable(Network network) { scheduleEvaluation(3000); }
-            @Override public void onLost(Network network) { scheduleEvaluation(3000); }
-            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) { scheduleEvaluation(3000); }
-        };
-        try {
-            NetworkRequest request = new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build();
-            connectivity.registerNetworkCallback(request, wifiCallback);
-        } catch (Exception e) {
-            setStatus("Не удалось отслеживать Wi-Fi: " + e.getClass().getSimpleName());
-        }
+    @Override public void onDestroy() {
+        running = false;
+        handler.removeCallbacksAndMessages(null);
+        if (watcher != null) watcher.stop();
+        if (prefs != null) prefs.unregisterOnSharedPreferenceChangeListener(prefsListener);
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.cancel(ID_PROMPT);
+        super.onDestroy();
     }
 
-    private void scheduleEvaluation(long delayMs) {
-        handler.removeCallbacks(evaluateRunnable);
-        handler.postDelayed(evaluateRunnable, delayMs);
+    @Override public IBinder onBind(Intent intent) { return null; }
+
+    /** Coalesces bursts of network events: the first event starts the timer, later ones don't push it back. */
+    private void schedule(long delayMs) {
+        if (evaluationPending) return;
+        evaluationPending = true;
+        handler.postDelayed(evaluate, delayMs);
     }
-    private final Runnable evaluateRunnable = this::evaluateNetwork;
 
-    private void evaluateNetwork() {
-        boolean wifiConnected = isWifiConnected();
-        String current = wifiConnected ? readSsid() : null;
-        String previous = prefs.getString(LAST_SSID, "");
-        Set<String> white = prefs.getStringSet(MainActivity.WHITE, Collections.emptySet());
-        Set<String> black = prefs.getStringSet(MainActivity.BLACK, Collections.emptySet());
+    private void evaluate() {
+        evaluationPending = false;
+        NetworkProbe.Snapshot now = NetworkProbe.read(this, watcher == null ? null : watcher.knownSsid());
+        NetworkRuleDecision decision = NetworkRuleDecision.evaluate(now.transport, now.ssid,
+                Store.set(prefs, Store.NO_VPN), Store.set(prefs, Store.WITH_VPN),
+                Store.unknownWifiConnects(prefs), Store.mobileConnects(prefs));
 
-        if (wifiConnected && current == null) {
-            setStatus("Wi-Fi подключён, Android скрыл имя сети; проверь разрешение и включи геолокацию");
+        statusLine = now.describe() + " · VPN " + (now.vpnActive ? "включён" : "выключен");
+        ruleLine = decision.reason;
+
+        if (decision.key.equals(prefs.getString(Store.LAST_DECISION, ""))) {
+            updateStatusNotification();
             return;
         }
+        prefs.edit().putString(Store.LAST_DECISION, decision.key).apply();
+        EventLog.add(this, now.describe() + ": " + decision.reason);
+        cancelVerify();
 
-        NetworkRuleDecision target = NetworkRuleDecision.evaluate(wifiConnected, current, previous, white, black);
+        if (decision.connect == null) {
+            cancelPrompt();
+        } else if (Store.checkVpnState(prefs) && now.vpnActive == decision.connect) {
+            cancelPrompt();
+            String text = decision.connect ? "VPN уже включён" : "VPN уже выключен";
+            EventLog.add(this, text + " — команда не нужна");
+            Store.recordAction(prefs, text);
+        } else {
+            sendVpnCommand(decision.connect, decision.reason);
+        }
+        updateStatusNotification();
+    }
 
-        String previousDecision = prefs.getString(LAST_DECISION, "");
-        if (target.key.equals(previousDecision)) {
-            setStatus(target.connect != null
-                    ? "Сеть не изменилась · повторную команду не отправляю"
-                    : target.reason);
+    private void sendVpnCommand(boolean connect, String reason) {
+        String uri = connect ? Store.connectUri(prefs) : Store.disconnectUri(prefs);
+        String verb = connect ? "Включение VPN" : "Выключение VPN";
+        if (!Health.backgroundLaunch(this)) {
+            EventLog.add(this, verb + ": нет разрешения «Поверх других окон», прошу нажать уведомление");
+            Store.recordAction(prefs, verb + ": ждёт нажатия на уведомление");
+            showPrompt(connect, reason);
             return;
         }
-
-        if (target.connect != null) requestVpnAction(target.connect, target.reason);
-        else setStatus(target.reason);
-        prefs.edit()
-                .putString(LAST_SSID, wifiConnected ? current : "")
-                .putString(LAST_DECISION, target.key)
-                .apply();
+        try {
+            startActivity(vpnIntent(uri));
+            EventLog.add(this, verb + ": открыл " + uri);
+            Store.recordAction(prefs, verb + ": команда отправлена");
+            if (Store.checkVpnState(prefs)) scheduleVerify(connect, reason);
+        } catch (ActivityNotFoundException e) {
+            EventLog.add(this, verb + ": нет приложения для " + uri + " — проверь VPN-приложение и команды в «Ещё»");
+            Store.recordAction(prefs, verb + ": VPN-приложение не найдено");
+        } catch (RuntimeException e) {
+            EventLog.add(this, verb + ": Android заблокировал запуск (" + e.getClass().getSimpleName() + ")");
+            Store.recordAction(prefs, verb + ": ждёт нажатия на уведомление");
+            showPrompt(connect, reason);
+        }
     }
 
-    private boolean isWifiConnected() {
-        try {
-            if (connectivity == null) return false;
-            for (Network network : connectivity.getAllNetworks()) {
-                NetworkCapabilities caps = connectivity.getNetworkCapabilities(network);
-                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return true;
+    /** Some firmwares (MIUI) silently drop background launches; check the result and fall back to a prompt. */
+    private void scheduleVerify(boolean connect, String reason) {
+        verify = () -> {
+            verify = null;
+            NetworkProbe.Snapshot now = NetworkProbe.read(this, watcher == null ? null : watcher.knownSsid());
+            if (now.vpnActive == connect) {
+                Store.recordAction(prefs, connect ? "VPN включён" : "VPN выключен");
+                EventLog.add(this, connect ? "Проверка: VPN включился" : "Проверка: VPN выключился");
+                cancelPrompt();
+            } else {
+                EventLog.add(this, "Проверка: VPN не переключился за " + VERIFY_MS / 1000 + " с — прошу нажать уведомление");
+                Store.recordAction(prefs, (connect ? "Включение" : "Выключение") + " VPN не подтвердилось");
+                showPrompt(connect, reason);
             }
-            return false;
-        } catch (Exception e) { return false; }
+            statusLine = now.describe() + " · VPN " + (now.vpnActive ? "включён" : "выключен");
+            updateStatusNotification();
+        };
+        handler.postDelayed(verify, VERIFY_MS);
     }
 
-    private String readSsid() {
-        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return null;
-        try {
-            if (Build.VERSION.SDK_INT >= 29 && connectivity != null) {
-                for (Network network : connectivity.getAllNetworks()) {
-                    NetworkCapabilities caps = connectivity.getNetworkCapabilities(network);
-                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                            && caps.getTransportInfo() instanceof WifiInfo) {
-                        String ssid = cleanSsid(((WifiInfo) caps.getTransportInfo()).getSSID());
-                        if (ssid != null) return ssid;
-                    }
+    private void cancelVerify() {
+        if (verify != null) handler.removeCallbacks(verify);
+        verify = null;
+    }
+
+    private void checkUpdates() {
+        handler.postDelayed(checkUpdates, UPDATE_CHECK_MS);
+        new Thread(() -> {
+            try {
+                Updater.Release release = Updater.fetchLatest();
+                prefs.edit().putString(Store.UPDATE_TAG, release.tag)
+                        .putLong(Store.UPDATE_CHECKED_AT, System.currentTimeMillis()).apply();
+                if (Updater.isNewer(release.tag) && !release.tag.equals(prefs.getString(Store.UPDATE_NOTIFIED_TAG, ""))) {
+                    prefs.edit().putString(Store.UPDATE_NOTIFIED_TAG, release.tag).apply();
+                    EventLog.add(this, "Доступно обновление " + release.tag);
+                    handler.post(() -> showUpdateNotification(release.tag));
+                }
+            } catch (Exception ignored) {
+                // Offline or GitHub unavailable: try again on the next cycle.
+            }
+        }, "AwayMode-update-check").start();
+    }
+
+    // ---- Notifications ----
+
+    private void createChannels() {
+        if (Build.VERSION.SDK_INT < 26) return;
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        NotificationChannel status = new NotificationChannel(CHANNEL_STATUS, "Мониторинг сети", NotificationManager.IMPORTANCE_LOW);
+        status.setDescription("Постоянное уведомление о текущей сети и правиле");
+        status.setShowBadge(false);
+        nm.createNotificationChannel(status);
+        NotificationChannel actions = new NotificationChannel(CHANNEL_ACTIONS, "Нужно действие", NotificationManager.IMPORTANCE_HIGH);
+        actions.setDescription("Просьба переключить VPN, когда Android не дал сделать это автоматически, и обновления");
+        nm.createNotificationChannel(actions);
+    }
+
+    private void enterForeground(Notification notification) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            int special = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+            if (Health.fineLocation(this)) {
+                try {
+                    // The location type keeps Wi-Fi names readable while the app is in the background.
+                    startForeground(ID_STATUS, notification, special | ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+                    return;
+                } catch (RuntimeException notEligible) {
+                    // Started from the background without "Allow all the time": fall back.
                 }
             }
-            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-            if (wm == null) return null;
-            WifiInfo info = wm.getConnectionInfo();
-            if (info == null) return null;
-            return cleanSsid(info.getSSID());
-        } catch (Exception e) { return null; }
-    }
-
-    private String cleanSsid(String ssid) {
-        if (ssid == null || ssid.equals(WifiManager.UNKNOWN_SSID) || ssid.equals("<unknown ssid>")) return null;
-        if (ssid.length() >= 2 && ssid.startsWith("\"") && ssid.endsWith("\"")) ssid = ssid.substring(1, ssid.length() - 1);
-        return ssid.trim().isEmpty() ? null : ssid.trim();
-    }
-
-    private void requestVpnAction(boolean connect, String reason) {
-        String action = connect ? "connect" : "disconnect";
-        lastConnectRequested = connect;
-        String uri = connect ? "incy://connect" : "incy://disconnect";
-        MainActivity.appendLog(this, "Отправляю " + uri + ". Причина: " + reason);
-        try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(uri));
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(intent);
-            setStatus(reason + ". Команда передана Android; проверь фактический статус INCY.");
-        } catch (ActivityNotFoundException e) {
-            setStatus("Не найден обработчик " + uri + ". Проверь установку INCY.");
-        } catch (Exception e) {
-            setStatus("Android не разрешил запуск INCY из фона: " + e.getClass().getSimpleName() + ". Используй кнопку в уведомлении.");
-        }
-        updateNotification();
-    }
-
-    private void setStatus(String value) {
-        if (value.equals(statusText)) return;
-        statusText = value;
-        MainActivity.appendLog(this, value);
-        updateNotification();
-    }
-
-    private void createChannel() {
-        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel channel = new NotificationChannel(CHANNEL, "AwayMode — автоматизация", NotificationManager.IMPORTANCE_LOW);
-            channel.setDescription("Состояние фонового мониторинга Wi-Fi");
-            NotificationManager nm = getSystemService(NotificationManager.class);
-            if (nm != null) nm.createNotificationChannel(channel);
+            startForeground(ID_STATUS, notification, special);
+        } else {
+            startForeground(ID_STATUS, notification);
         }
     }
 
-    private Notification buildNotification(String text) {
-        Intent openApp = new Intent(this, MainActivity.class);
-        PendingIntent content = PendingIntent.getActivity(this, 1, openApp, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        String deepLink = lastConnectRequested ? "incy://connect" : "incy://disconnect";
-        Intent openIncy = new Intent(Intent.ACTION_VIEW, Uri.parse(deepLink));
-        PendingIntent action = PendingIntent.getActivity(this, 2, openIncy, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
-        b.setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("AwayMode " + BuildConfig.VERSION_NAME + " работает")
-                .setContentText(text)
-                .setStyle(new Notification.BigTextStyle().bigText(text + "\n" + statusText))
-                .setContentIntent(content).setOngoing(true)
-                .addAction(new Notification.Action.Builder(0, "Открыть INCY", action).build());
+    private Notification buildStatusNotification() {
+        Notification.Builder b = builder(CHANNEL_STATUS)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(statusLine)
+                .setContentText(ruleLine.isEmpty() ? "AwayMode следит за сетью" : ruleLine)
+                .setContentIntent(openApp(0))
+                .setOngoing(true)
+                .setShowWhen(false)
+                .addAction(new Notification.Action.Builder(null, "VPN вкл", vpnPending(true)).build())
+                .addAction(new Notification.Action.Builder(null, "VPN выкл", vpnPending(false)).build());
         return b.build();
     }
 
-    private void updateNotification() {
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (nm != null) nm.notify(NOTIFICATION_ID, buildNotification(statusText));
+    private void updateStatusNotification() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.notify(ID_STATUS, buildStatusNotification());
     }
 
-    @Override public void onDestroy() {
-        handler.removeCallbacksAndMessages(null);
-        if (prefs != null) prefs.edit().putBoolean(MainActivity.SERVICE_ALIVE, false).apply();
-        if (prefs != null) prefs.unregisterOnSharedPreferenceChangeListener(ruleListener);
-        if (connectivity != null && callback != null) {
-            try { connectivity.unregisterNetworkCallback(callback); } catch (Exception ignored) {}
-        }
-        if (connectivity != null && wifiCallback != null) {
-            try { connectivity.unregisterNetworkCallback(wifiCallback); } catch (Exception ignored) {}
-        }
-        super.onDestroy();
+    private void showPrompt(boolean connect, String reason) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        Notification n = builder(CHANNEL_ACTIONS)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(connect ? "Нажмите, чтобы включить VPN" : "Нажмите, чтобы выключить VPN")
+                .setContentText(reason)
+                .setContentIntent(vpnPending(connect))
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_REMINDER)
+                .build();
+        nm.notify(ID_PROMPT, n);
     }
-    @Override public IBinder onBind(Intent intent) { return null; }
+
+    private void cancelPrompt() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.cancel(ID_PROMPT);
+    }
+
+    private void showUpdateNotification(String tag) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        Notification n = builder(CHANNEL_ACTIONS)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("Доступна версия " + tag)
+                .setContentText("Нажмите, чтобы обновить AwayMode")
+                .setContentIntent(openApp(3))
+                .setAutoCancel(true)
+                .build();
+        nm.notify(ID_UPDATE, n);
+    }
+
+    @SuppressWarnings("deprecation")
+    private Notification.Builder builder(String channel) {
+        return Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, channel) : new Notification.Builder(this);
+    }
+
+    private PendingIntent openApp(int page) {
+        Intent intent = new Intent(this, MainActivity.class)
+                .putExtra(EXTRA_OPEN_PAGE, page)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        return PendingIntent.getActivity(this, 100 + page, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private PendingIntent vpnPending(boolean connect) {
+        String uri = connect ? Store.connectUri(prefs) : Store.disconnectUri(prefs);
+        return PendingIntent.getActivity(this, connect ? 1 : 2, vpnIntent(uri),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    static Intent vpnIntent(String uri) {
+        return new Intent(Intent.ACTION_VIEW, Uri.parse(uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    }
 }

@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.pm.PackageInstaller;
 import android.os.Build;
 
+/** Receives the result of an in-app update installation. */
 public class InstallStatusReceiver extends BroadcastReceiver {
     static final String ACTION = "ru.awaymode.app.INSTALL_STATUS";
 
@@ -13,28 +14,27 @@ public class InstallStatusReceiver extends BroadcastReceiver {
         int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         String message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-            Intent confirmation;
-            if (Build.VERSION.SDK_INT >= 33) {
-                confirmation = intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class);
-            } else {
-                //noinspection deprecation
-                confirmation = intent.getParcelableExtra(Intent.EXTRA_INTENT);
-            }
+            Intent confirmation = Build.VERSION.SDK_INT >= 33
+                    ? intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class)
+                    : legacyIntentExtra(intent);
             if (confirmation != null) {
                 confirmation.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 context.startActivity(confirmation);
-                MainActivity.appendLog(context, "Android открыл подтверждение установки обновления");
+                EventLog.add(context, "Обновление: ждём подтверждения установки");
             } else {
-                MainActivity.appendLog(context, "Android запросил подтверждение, но не передал экран установки");
+                EventLog.add(context, "Обновление: Android не показал окно подтверждения");
             }
         } else if (status == PackageInstaller.STATUS_SUCCESS) {
-            MainActivity.appendLog(context, "Обновление AwayMode установлено");
+            EventLog.add(context, "Обновление установлено");
+        } else if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
+            EventLog.add(context, "Обновление: установка отменена");
         } else {
-            context.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE).edit()
-                    .remove(MainActivity.RESTORE_AUTO_AFTER_UPDATE)
-                    .remove(MainActivity.RESTORE_AUTO_TIMESTAMP)
-                    .apply();
-            MainActivity.appendLog(context, "Установка обновления не выполнена: " + status + " " + (message == null ? "" : message));
+            EventLog.add(context, "Обновление не установлено (код " + status + ")" + (message == null ? "" : ": " + message));
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Intent legacyIntentExtra(Intent intent) {
+        return intent.getParcelableExtra(Intent.EXTRA_INTENT);
     }
 }
