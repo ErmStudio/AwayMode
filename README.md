@@ -1,4 +1,4 @@
-# AwayMode 0.4.0
+# AwayMode 0.5.0
 
 Android app (Java, no third-party runtime libraries) that turns a VPN off on trusted Wi-Fi networks and on everywhere else. It drives the VPN app through deep links (`incy://connect` / `incy://disconnect` by default, configurable).
 
@@ -9,6 +9,9 @@ Android app (Java, no third-party runtime libraries) that turns a VPN off on tru
 - **Background launch.** Android 10+ blocks opening another app from the background. With the *Поверх других окон* permission AwayMode opens the VPN app directly; without it, it shows a notification to tap.
 - **Wi-Fi name in the background** needs location access set to *Разрешить в любом режиме* and location services on. The *Статус* tab lists every missing permission with a button to fix it.
 - **Survives reboots and updates**: monitoring restarts after `BOOT_COMPLETED` and `MY_PACKAGE_REPLACED` if it was on.
+
+## Changes in 0.5.0
+- Dark theme with a sun/moon switch in the header. The choice is saved and the whole app (screens, dialogs, system bars) re-colours; the light theme is unchanged.
 
 ## Changes in 0.4.0
 - New interface: *Статус* (state, current network, setup checklist), *Сети* (defaults, saved networks, removal), *Журнал*, *Ещё* (updates, VPN commands, background settings).

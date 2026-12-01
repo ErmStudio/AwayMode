@@ -53,6 +53,7 @@ public class MainActivity extends Activity {
     private final ScrollView[] scrolls = new ScrollView[4];
     private final TextView[] navItems = new TextView[4];
     private int currentPage = PAGE_STATUS;
+    private boolean darkTheme;
     private NetworkWatcher watcher;
     private boolean refreshPending;
 
@@ -72,11 +73,20 @@ public class MainActivity extends Activity {
     // ---- Lifecycle ----
 
     @Override protected void onCreate(Bundle state) {
-        super.onCreate(state);
         prefs = Store.prefs(this);
+        darkTheme = prefs.getBoolean(Store.THEME_DARK, false);
+        setTheme(darkTheme ? R.style.AppTheme_Dark : R.style.AppTheme);
+        Ui.applyTheme(darkTheme);
+        super.onCreate(state);
         ui = new Ui(this);
         buildShell();
-        showPage(pageFromIntent(getIntent(), PAGE_STATUS));
+        int startPage = state != null ? state.getInt("page", PAGE_STATUS) : pageFromIntent(getIntent(), PAGE_STATUS);
+        showPage(startPage >= 0 && startPage < pages.length ? startPage : PAGE_STATUS);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putInt("page", currentPage);
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -149,6 +159,17 @@ public class MainActivity extends Activity {
         TextView name = ui.text("AwayMode", 18, Ui.TEXT, true);
         header.addView(name, ui.weight(10));
         header.addView(ui.chip("v" + BuildConfig.VERSION_NAME, Ui.NEUTRAL_BG, Ui.MUTED));
+        ImageView themeToggle = new ImageView(this);
+        themeToggle.setImageResource(darkTheme ? R.drawable.ic_sun : R.drawable.ic_moon);
+        themeToggle.setColorFilter(Ui.TEXT);
+        themeToggle.setContentDescription(darkTheme ? "Светлая тема" : "Тёмная тема");
+        themeToggle.setPadding(ui.dp(9), ui.dp(9), ui.dp(9), ui.dp(9));
+        themeToggle.setClickable(true);
+        themeToggle.setFocusable(true);
+        themeToggle.setOnClickListener(v -> toggleTheme());
+        LinearLayout.LayoutParams themep = new LinearLayout.LayoutParams(ui.dp(40), ui.dp(40));
+        themep.leftMargin = ui.dp(6);
+        header.addView(themeToggle, themep);
         shell.addView(header, ui.full());
 
         FrameLayout host = new FrameLayout(this);
@@ -231,13 +252,20 @@ public class MainActivity extends Activity {
 
     @SuppressWarnings("deprecation")
     private void configureSystemBars() {
+        int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController c = getWindow().getInsetsController();
-            int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-            if (c != null) c.setSystemBarsAppearance(light, light);
+            if (c != null) c.setSystemBarsAppearance(darkTheme ? 0 : light, light);
         } else {
-            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+            getWindow().getDecorView().setSystemUiVisibility(darkTheme ? 0
+                    : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         }
+    }
+
+    private void toggleTheme() {
+        darkTheme = !darkTheme;
+        prefs.edit().putBoolean(Store.THEME_DARK, darkTheme).apply();
+        recreate();
     }
 
     // ---- Status page ----
@@ -249,15 +277,15 @@ public class MainActivity extends Activity {
 
         boolean enabled = prefs.getBoolean(Store.AUTO, false);
         boolean running = WifiMonitorService.running;
-        int fill = !enabled ? Ui.CARD : running ? Ui.GREEN : Ui.AMBER_BG;
-        int fg = !enabled ? Ui.TEXT : running ? 0xFFFFFFFF : Ui.AMBER;
+        int fill = !enabled ? Ui.CARD : running ? Ui.GREEN_BG : Ui.AMBER_BG;
+        int fg = !enabled ? Ui.TEXT : running ? Ui.GREEN : Ui.AMBER;
         LinearLayout hero = enabled ? ui.card(fill) : ui.card();
         LinearLayout heroRow = ui.row();
         LinearLayout heroText = ui.column();
         heroText.addView(ui.text(!enabled ? "Автопереключение выключено" : running ? "Автопереключение работает" : "Запускается…", 18, fg, true));
         TextView heroHint = ui.text(!enabled ? "Включи, и VPN будет переключаться сам при смене сети"
                 : running ? "Следит за сетью в фоне, даже когда приложение закрыто"
-                : "Служба мониторинга ещё не ответила", 13, enabled && running ? 0xDDFFFFFF : Ui.MUTED, false);
+                : "Служба мониторинга ещё не ответила", 13, Ui.MUTED, false);
         heroText.addView(heroHint, ui.full(4, 0));
         heroRow.addView(heroText, ui.weight(0));
         Switch toggle = new Switch(this);
@@ -310,7 +338,7 @@ public class MainActivity extends Activity {
             LinearLayout banner = ui.card(Ui.BLUE_BG);
             LinearLayout r = ui.row();
             r.addView(ui.text("Доступна версия " + tag, 15, Ui.BLUE, true), ui.weight(0));
-            TextView go = ui.button("Обновить", Ui.BLUE, 0xFFFFFFFF);
+            TextView go = ui.button("Обновить", Ui.BLUE_SOLID, 0xFFFFFFFF);
             go.setOnClickListener(v -> { showPage(PAGE_MORE); onUpdateButton(); });
             r.addView(go);
             banner.addView(r);
@@ -432,7 +460,7 @@ public class MainActivity extends Activity {
         text.addView(ui.text(issue.title, 15, Ui.TEXT, true));
         text.addView(ui.text(issue.description, 13, Ui.MUTED, false), ui.full(2, 0));
         r.addView(text, ui.weight(0));
-        TextView fix = ui.button(issue.action, Ui.DARK, 0xFFFFFFFF);
+        TextView fix = ui.button(issue.action, Ui.PRIMARY_FILL, Ui.PRIMARY_TEXT);
         fix.setOnClickListener(v -> issue.fix.run());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = ui.dp(12);

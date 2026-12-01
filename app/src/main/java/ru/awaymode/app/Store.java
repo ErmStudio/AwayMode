@@ -14,6 +14,7 @@ final class Store {
     static final String WITH_VPN = "black_ssids";
     static final String KNOWN = "known_ssids";
     static final String AUTO = "automation_enabled";
+    static final String THEME_DARK = "ui_theme_dark";
     static final String UNKNOWN_WIFI_CONNECT = "unknown_wifi_connect";
     static final String MOBILE_CONNECT = "mobile_connect";
     static final String CONNECT_URI = "vpn_connect_uri";
